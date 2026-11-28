@@ -1,0 +1,528 @@
+if _G.CarThiefCleanup then pcall(_G.CarThiefCleanup) end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
+local RunService = game:GetService("RunService")
+
+local lp = Players.LocalPlayer
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+local running = true
+local infFuel = true
+local espEnabled = false
+local antiEject = false
+local antiAdminBlock = true
+local targetSeat = nil
+local fuelConn = nil
+local fuelTables = {}
+
+local Rayfield
+for _, u in ipairs({
+   "https://sirius.menu/rayfield",
+   "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua"
+}) do
+   local ok, r = pcall(function() return loadstring(game:HttpGet(u))() end)
+   if ok and type(r) == "table" then Rayfield = r break end
+end
+if not Rayfield then warn("Rayfield load failed") return end
+
+local getConsts = (debug and debug.getconstants) or getconstants
+local getUps = (debug and debug.getupvalues) or getupvalues
+local setUp = (debug and debug.setupvalue) or setupvalue
+local isCClosure = iscclosure or function() return false end
+
+local adminRemoteNames = {
+   AdminLog = true,
+   AdminReply = true,
+   AdminPanel = true,
+   AdminChat = true
+}
+
+local stopContainers = {
+   Workspace=true, Town=true, Desert=true, NewMap=true, Island=true,
+   Bank=true, Mall=true, Hideout=true, Cars=true, ParkedCars=true,
+   PoliceStation=true, Loot=true
+}
+
+local function getVehicleModel(obj)
+   if not obj then return nil end
+   local curr, best = obj, nil
+   while curr and not stopContainers[curr.Name] do
+      if curr:IsA("Model") then best = curr end
+      curr = curr.Parent
+   end
+   return best
+end
+
+local function isSafeTable(t)
+   if type(t) ~= "table" then return false end
+   local count = 0
+   for k, v in pairs(t) do
+      count = count + 1
+      if count > 90 then return false end
+      if typeof(k) == "Instance" or typeof(v) == "Instance" then
+         return false
+      end
+   end
+   return true
+end
+
+-- เจาะดัก Hook ฝั่ง Client (กันการบล็อกแอดมิน + หลอกเช็ก Gamepass ฝั่ง Client)
+local function installSystemHooks()
+   if not hookmetamethod or _G.SystemHackHooked then return end
+   _G.SystemHackHooked = true
+
+   pcall(function()
+      local oldNamecall
+      oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+         local method = getnamecallmethod()
+         if not checkcaller() and typeof(self) == "Instance" then
+            if antiAdminBlock and adminRemoteNames[self.Name] and (method == "FireServer" or method == "InvokeServer") then
+               return nil
+            end
+            if self == MarketplaceService and method == "UserOwnsGamePassAsync" then
+               return true
+            end
+            if self.Name == "ShopRobuxCheck" and method == "InvokeServer" then
+               return true
+            end
+         end
+         return oldNamecall(self, ...)
+      end)
+   end)
+end
+
+installSystemHooks()
+
+local function collectVehicles()
+   local list, seen = {}, {}
+   local lootFolder = Workspace:FindFirstChild("Loot")
+
+   for _, d in ipairs(Workspace:GetDescendants()) do
+      if d:IsA("VehicleSeat") or (d:IsA("Seat") and string.find(string.lower(d.Name), "drive")) then
+         if not (lootFolder and d:IsDescendantOf(lootFolder)) then
+            local model = getVehicleModel(d)
+            if model and not seen[model] then
+               local mn = string.lower(model.Name)
+               if model.Name ~= "Truck" and model.Name ~= "ArmoredTruck"
+                  and not string.find(mn, "chair") and not string.find(mn, "bench") then
+                  seen[model] = true
+                  local isHeli = string.find(mn, "heli") or string.find(mn, "chopper")
+                  local stealPr = model:FindFirstChild("StealPrompt", true)
+                  local doorPr = model:FindFirstChild("DoorPrompt", true)
+                  local isGamepassCar = stealPr and string.find(string.lower(stealPr.ActionText), "car thief")
+                  table.insert(list, {
+                     model = model,
+                     seat = d,
+                     isHeli = isHeli,
+                     isGamepassCar = isGamepassCar,
+                     doorPrompt = doorPr,
+                     stealPrompt = stealPr
+                  })
+               end
+            end
+         end
+      end
+   end
+   return list
+end
+
+-- 1. เจาะระบบของแมป: รื้อตาราง/ฟังก์ชัน/Attribute เรื่อง CarThief, Unlocked และ Fuel
+local function breachMapSystem()
+   installSystemHooks()
+   local patched = 0
+   table.clear(fuelTables)
+
+   for _, k in ipairs({ "CarThief", "HasCarThief", "CanStealCars", "UnlockedCarThief", "StealCar", "HasKey", "HeliKey", "PoliceKey", "IsAdmin", "Admin" }) do
+      pcall(function() lp:SetAttribute(k, true) end)
+   end
+
+   local seenTbl, seenFn = {}, {}
+   if type(getgc) == "function" then
+      local okGc, gcList = pcall(function() return getgc() end)
+      if okGc and type(gcList) == "table" then
+         local limit = math.min(#gcList, 12000)
+         for i = 1, limit do
+            local item = gcList[i]
+            if type(item) == "table" and not seenTbl[item] and isSafeTable(item) then
+               seenTbl[item] = true
+               if type(rawget(item, "Fuel")) == "number" then
+                  pcall(rawset, item, "Fuel", rawget(item, "MaxFuel") or 100)
+                  table.insert(fuelTables, item)
+               end
+               for k, v in pairs(item) do
+                  if type(k) == "string" then
+                     local lk = string.lower(k)
+                     if type(v) == "boolean" and not v then
+                        if string.find(lk, "carthief", 1, true) or string.find(lk, "steal", 1, true) or lk == "unlocked" then
+                           if pcall(rawset, item, k, true) then patched = patched + 1 end
+                        end
+                     end
+                  end
+               end
+            elseif type(item) == "function" and not seenFn[item] and not isCClosure(item) and getConsts and getUps then
+               seenFn[item] = true
+               local okC, consts = pcall(getConsts, item)
+               if okC and type(consts) == "table" then
+                  local hit = false
+                  for _, c in pairs(consts) do
+                     if type(c) == "string" then
+                        local lc = string.lower(c)
+                        if string.find(lc, "car thief", 1, true) or string.find(lc, "carthief", 1, true) or lc == "stealprompt" or string.find(lc, "admin", 1, true) then
+                           hit = true
+                           break
+                        end
+                     end
+                  end
+                  if hit then
+                     local okU, ups = pcall(getUps, item)
+                     if okU and type(ups) == "table" then
+                        for idx, uVal in pairs(ups) do
+                           if type(uVal) == "table" and not seenTbl[uVal] and isSafeTable(uVal) then
+                              seenTbl[uVal] = true
+                              for uk, uv in pairs(uVal) do
+                                 if type(uk) == "string" and type(uv) == "boolean" and not uv then
+                                    local ulk = string.lower(uk)
+                                    if string.find(ulk, "thief", 1, true) or string.find(ulk, "steal", 1, true) or ulk == "unlocked" then
+                                       if pcall(rawset, uVal, uk, true) then patched = patched + 1 end
+                                    end
+                                 end
+                              end
+                           elseif type(uVal) == "boolean" and not uVal and setUp then
+                              local okN, uName = pcall(debug and debug.getupvalue, item, idx)
+                              if okN and type(uName) == "string" then
+                                 local uln = string.lower(uName)
+                                 if string.find(uln, "thief", 1, true) or string.find(uln, "steal", 1, true) or uln == "unlocked" then
+                                    if pcall(setUp, item, idx, true) then patched = patched + 1 end
+                                 end
+                              end
+                           end
+                        end
+                     end
+                  end
+               end
+            end
+         end
+      end
+   end
+
+   local vehs = collectVehicles()
+   for _, v in ipairs(vehs) do
+      v.seat.Disabled = false
+      v.model:SetAttribute("Unlocked", true)
+      if v.model:GetAttribute("Fuel") ~= nil then v.model:SetAttribute("Fuel", 100) end
+      for _, pr in ipairs({ v.doorPrompt, v.stealPrompt }) do
+         if pr then
+            pr.Enabled = true
+            pr.HoldDuration = 0
+            pr.MaxActivationDistance = 40
+            pr.RequiresLineOfSight = false
+         end
+      end
+   end
+
+   return #vehs, patched
+end
+
+-- เจาะดึงคำสั่งและรีโมตแอดมินออกมาดู + คัดลอกลงคลิปบอร์ด
+local function extractAdminSystem()
+   local lines = { "=== ADMIN SYSTEM BREACH EXTRACT ===" }
+   local foundRemotes = 0
+
+   if remotes then
+      for name in pairs(adminRemoteNames) do
+         local rem = remotes:FindFirstChild(name)
+         if rem then
+            foundRemotes = foundRemotes + 1
+            table.insert(lines, "Remote: " .. rem:GetFullName() .. " [" .. rem.ClassName .. "]")
+         end
+      end
+      for _, d in ipairs(remotes:GetDescendants()) do
+         if string.find(string.lower(d.Name), "admin", 1, true) and not adminRemoteNames[d.Name] then
+            foundRemotes = foundRemotes + 1
+            table.insert(lines, "RemoteExtra: " .. d:GetFullName() .. " [" .. d.ClassName .. "]")
+         end
+      end
+   end
+
+   if type(getgc) == "function" and getConsts then
+      pcall(function()
+         local gc = getgc()
+         local lim = math.min(#gc, 10000)
+         for i = 1, lim do
+            local fn = gc[i]
+            if type(fn) == "function" and not isCClosure(fn) then
+               local okC, consts = pcall(getConsts, fn)
+               if okC and type(consts) == "table" then
+                  for _, c in pairs(consts) do
+                     if type(c) == "string" and string.find(string.lower(c), "admin", 1, true) and #c <= 45 then
+                        table.insert(lines, "AdminConst: " .. c)
+                     end
+                  end
+               end
+            end
+         end
+      end)
+   end
+
+   if remotes then
+      local panel = remotes:FindFirstChild("AdminPanel")
+      if panel and panel:IsA("RemoteFunction") then
+         task.spawn(function()
+            local okR, res = pcall(function() return panel:InvokeServer() end)
+            if okR and res ~= nil then
+               Rayfield:Notify({ Title = "AdminPanel", Content = tostring(res), Duration = 4 })
+            end
+         end)
+      end
+   end
+
+   if setclipboard then
+      pcall(function() setclipboard(table.concat(lines, "\n")) end)
+   end
+
+   return foundRemotes, #lines
+end
+
+-- 2. ล็อกน้ำมัน 100% ทั้งในตารางระบบ & บนตัวรถ + กันเครื่องดับ
+local function enforceFuelAndEngine(model, seat)
+   for _, tbl in ipairs(fuelTables) do
+      if type(tbl) == "table" and type(rawget(tbl, "Fuel")) == "number" then
+         local maxF = rawget(tbl, "MaxFuel") or 100
+         if rawget(tbl, "Fuel") < maxF then pcall(rawset, tbl, "Fuel", maxF) end
+      end
+   end
+   if model then
+      if model:GetAttribute("Fuel") ~= nil and model:GetAttribute("Fuel") < 100 then
+         model:SetAttribute("Fuel", 100)
+      end
+      if seat and seat:IsA("VehicleSeat") then
+         seat.Disabled = false
+         local spd = model:GetAttribute("MaxSpeed") or 60
+         if seat.MaxSpeed < spd then seat.MaxSpeed = spd end
+      end
+   end
+end
+
+local function bindCarFuel(model, seat)
+   if fuelConn then pcall(function() fuelConn:Disconnect() end); fuelConn = nil end
+   if not model then return end
+   enforceFuelAndEngine(model, seat)
+   if model:GetAttribute("Fuel") ~= nil then
+      fuelConn = model:GetAttributeChangedSignal("Fuel"):Connect(function()
+         if infFuel and model and model.Parent then
+            enforceFuelAndEngine(model, seat)
+         end
+      end)
+   end
+end
+
+-- 3 & 4. วาร์ปปลดล็อก & ขึ้นนั่งคนขับรถ / เฮลิคอปเตอร์
+local function warpAndSit(wantHeli)
+   local char = lp.Character
+   local hum = char and char:FindFirstChildOfClass("Humanoid")
+   local hrp = char and char:FindFirstChild("HumanoidRootPart")
+   if not hum or not hrp then return false, "ไม่พบตัวละคร" end
+
+   breachMapSystem()
+
+   local best, minScore = nil, math.huge
+   for _, item in ipairs(collectVehicles()) do
+      if not item.seat.Occupant and ((wantHeli and item.isHeli) or (not wantHeli and not item.isHeli)) then
+         local dist = (item.seat.Position - hrp.Position).Magnitude
+         local score = dist + (item.isGamepassCar and 50000 or 0)
+         if score < minScore then minScore = score; best = item end
+      end
+   end
+
+   if not best then
+      return false, (wantHeli and "ไม่พบเฮลิคอปเตอร์ในแมป" or "ไม่พบรถจอดว่างในแมป")
+   end
+
+   if best.isGamepassCar and not wantHeli then
+      return false, "โซนนี้เหลือแต่รถติด Gamepass 299 Robux ลองหารถทั่วไปแถว Town.Cars"
+   end
+
+   bindCarFuel(best.model, best.seat)
+
+   local pr = best.doorPrompt or best.stealPrompt
+   local ref = (pr and pr.Parent and pr.Parent:IsA("BasePart") and pr.Parent) or best.seat
+   hrp.AssemblyLinearVelocity = Vector3.zero
+   hrp.CFrame = CFrame.new(ref.Position - (ref.CFrame.RightVector * 3.2) + Vector3.new(0, 1, 0), ref.Position)
+   task.wait(0.2)
+
+   if pr then
+      pr.Enabled = true
+      pr.HoldDuration = 0
+      if fireproximityprompt then pcall(function() fireproximityprompt(pr) end) end
+      pcall(function() pr:InputHoldBegin(); task.wait(0.05); pr:InputHoldEnd() end)
+      task.wait(0.18)
+   end
+
+   best.model:SetAttribute("Unlocked", true)
+   local nc = {}
+   for _, p in ipairs(char:GetDescendants()) do
+      if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false; table.insert(nc, p) end
+   end
+
+   targetSeat = best.seat
+   antiEject = true
+
+   for _ = 1, 4 do
+      if hum.SeatPart == best.seat then break end
+      best.seat.Disabled = false
+      hum.Jump = false
+      hrp.AssemblyLinearVelocity = Vector3.zero
+      hrp.CFrame = best.seat.CFrame
+      best.seat:Sit(hum)
+      if remotes and remotes:FindFirstChild("CarReseat") then
+         pcall(function() remotes.CarReseat:FireServer(best.seat) end)
+      end
+      task.wait(0.14)
+   end
+
+   for _, p in ipairs(nc) do if p and p.Parent then p.CanCollide = true end end
+   task.wait(0.45)
+
+   local dName = best.model:GetAttribute("DisplayName") or best.model.Name
+   if hum.SeatPart == best.seat then
+      bindCarFuel(best.model, best.seat)
+      return true, "ขึ้นขับ " .. tostring(dName) .. " สำเร็จ!"
+   else
+      antiEject = false
+      targetSeat = nil
+      return false, "เซิร์ฟเวอร์ยังบล็อกการนั่งรถคันนี้"
+   end
+end
+
+-- 5. วาร์ปรถลงจุดขาย ChopShop พร้อมวางล้อแนบพื้นถนนจริง
+local function getPosAndCF(inst)
+   if not inst then return nil, nil end
+   if inst:IsA("BasePart") then return inst.Position, inst.CFrame end
+   if inst:IsA("Attachment") then
+      local p = inst.Parent
+      return inst.WorldPosition, (p and p:IsA("BasePart")) and p.CFrame or CFrame.new(inst.WorldPosition)
+   end
+   if inst:IsA("Model") then
+      local cf = inst:GetPivot()
+      return cf.Position, cf
+   end
+   return nil, nil
+end
+
+local function tpToChopShop()
+   local char = lp.Character
+   local hum = char and char:FindFirstChildOfClass("Humanoid")
+   local hrp = char and char:FindFirstChild("HumanoidRootPart")
+   if not hrp then return false, "ไม่พบตัวละคร" end
+
+   local veh = hum and hum.SeatPart and getVehicleModel(hum.SeatPart) or nil
+   if not veh then return false, "กรุณากดปุ่มที่ 3 เพื่อขึ้นนั่งขับรถก่อน" end
+
+   local bestShop, sp, refPos, refCF, minD = nil, nil, nil, nil, math.huge
+   for _, d in ipairs(Workspace:GetDescendants()) do
+      if d.Name == "ChopShop" and (d:IsA("Model") or d:IsA("Folder")) then
+         local prompt = d:FindFirstChild("SellPrompt", true)
+         local pp = d:FindFirstChild("PromptPoint", true)
+         local pos, cf = getPosAndCF(pp)
+         if not pos and prompt then pos, cf = getPosAndCF(prompt.Parent) end
+         if not pos then pos, cf = getPosAndCF(d) end
+         if pos then
+            local dist = (pos - hrp.Position).Magnitude
+            if dist < minD then minD = dist; bestShop = d; sp = prompt; refPos = pos; refCF = cf end
+         end
+      end
+   end
+
+   if not refPos then return false, "ไม่พบจุดขาย ChopShop" end
+
+   local booth = bestShop and bestShop:FindFirstChild("Booth")
+   local sx, sz, ry, cnt = 0, 0, refPos.Y, 0
+   if bestShop then
+      for _, sub in ipairs(bestShop:GetDescendants()) do
+         if sub:IsA("BasePart") and (not booth or not sub:IsDescendantOf(booth)) then
+            if sub.Color.B > 0.65 and sub.Color.R < 0.35 then
+               sx = sx + sub.Position.X; sz = sz + sub.Position.Z; ry = sub.Position.Y; cnt = cnt + 1
+            end
+         end
+      end
+   end
+
+   local dx = cnt > 0 and (sx / cnt) or (refPos + refCF.RightVector * 10).X
+   local dz = cnt > 0 and (sz / cnt) or (refPos + refCF.RightVector * 10).Z
+
+   local ign = { veh, char }
+   if bestShop then table.insert(ign, bestShop) end
+   local params = RaycastParams.new()
+   params.FilterType = Enum.RaycastFilterType.Exclude
+   params.FilterDescendantsInstances = ign
+   params.RespectCanCollide = true
+
+   local ray = Workspace:Raycast(Vector3.new(dx, ry + 12, dz), Vector3.new(0, -50, 0), params)
+   local groundY = ray and ray.Position.Y or (ry - 3.5)
+
+   local flatPos = Vector3.new(dx, veh:GetPivot().Position.Y, dz)
+   local lookAt = Vector3.new(refPos.X, flatPos.Y, refPos.Z)
+   if (lookAt - flatPos).Magnitude < 0.1 then lookAt = flatPos + Vector3.new(0, 0, -5) end
+   local flatCF = CFrame.new(flatPos, lookAt)
+   veh:PivotTo(flatCF)
+
+   local lowestY = math.huge
+   for _, p in ipairs(veh:GetDescendants()) do
+      if p:IsA("BasePart") and p.CanCollide then
+         local cf, sz = p.CFrame, p.Size
+         local halfY = (math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.LookVector.Y) * sz.Z) * 0.5
+         local bottom = cf.Position.Y - halfY
+         if bottom < lowestY then lowestY = bottom end
+      end
+   end
+
+   if lowestY < math.huge then
+      local shiftY = (groundY + 0.05) - lowestY
+      veh:PivotTo(flatCF + Vector3.new(0, shiftY, 0))
+   end
+
+   for _, p in ipairs(veh:GetDescendants()) do
+      if p:IsA("BasePart") then
+         p.AssemblyLinearVelocity = Vector3.new(0, -2, 0)
+         p.AssemblyAngularVelocity = Vector3.zero
+      end
+   end
+
+   if sp then
+      sp.Enabled = true; sp.HoldDuration = 0; sp.MaxActivationDistance = 45; sp.RequiresLineOfSight = false
+      task.wait(0.2)
+      if fireproximityprompt then pcall(function() fireproximityprompt(sp) end) end
+   end
+   return true, "วางล้อรถแนบพื้นจุดขาย ChopShop เรียบร้อย!"
+end
+
+-- 6. มองทะลุรถในแมป & เฮลิคอปเตอร์ (สีฟ้าเข้ม)
+local function updateDarkBlueESP()
+   local activeModels = {}
+   if espEnabled then
+      for _, item in ipairs(collectVehicles()) do
+         activeModels[item.model] = true
+         local hl = item.model:FindFirstChild("DarkBlueVehESP")
+         if not hl then
+            hl = Instance.new("Highlight")
+            hl.Name = "DarkBlueVehESP"
+            hl.FillColor = Color3.fromRGB(0, 45, 180)
+            hl.FillTransparency = 0.25
+            hl.OutlineColor = Color3.fromRGB(30, 125, 255)
+            hl.OutlineTransparency = 0
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Parent = item.model
+         end
+      end
+   end
+
+   for _, d in ipairs(Workspace:GetDescendants()) do
+      if d:IsA("Highlight") and d.Name == "DarkBlueVehESP" then
+         if not espEnabled or not activeModels[d.Parent] then d:Destroy() end
+      end
+   end
+end
+
+local hb =
